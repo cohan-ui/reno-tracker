@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Renovation Tracker</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+  <script>
+    tailwind.config = {
+      theme: { extend: { fontFamily: { sans: ['-apple-system','BlinkMacSystemFont','Segoe UI','Roboto','sans-serif'] } } }
+    }
+  </script>
+  <style>
+    [x-cloak] { display: none; }
+    .tab-active { border-bottom: 2px solid #2563eb; color: #2563eb; }
+    .tab-inactive { border-bottom: 2px solid transparent; color: #64748b; }
+    .burndown-fill { transition: width 0.6s ease; }
+  </style>
+</head>
+<body class="bg-slate-100 min-h-screen text-slate-800 font-sans">
+
+<!-- ── HERO / BURNDOWN ────────────────────────────────────────────── -->
+<div id="hero" class="bg-slate-900 text-white"></div>
+
+<!-- ── STICKY NAV ─────────────────────────────────────────────────── -->
+<div id="nav" class="bg-white border-b border-slate-200 sticky top-0 z-20 shadow-sm"></div>
+
+<!-- ── PAGE CONTENT ───────────────────────────────────────────────── -->
+<div id="content" class="max-w-7xl mx-auto px-4 md:px-6 py-6"></div>
+
+<!-- ── MODAL ──────────────────────────────────────────────────────── -->
+<div id="modal-overlay" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+  <div id="modal-box" class="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto"></div>
+</div>
+
+<!-- ── CONFIRM DIALOG ─────────────────────────────────────────────── -->
+<div id="confirm-overlay" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+  <div class="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 text-center">
+    <div class="text-4xl mb-3">🗑️</div>
+    <div class="font-semibold text-lg mb-2">Confirm Delete</div>
+    <div id="confirm-msg" class="text-slate-500 text-sm mb-5"></div>
+    <div class="flex justify-center gap-3">
+      <button data-action="close-confirm" class="px-4 py-2 rounded-lg bg-slate-100 text-slate-600 text-sm font-medium hover:bg-slate-200">Cancel</button>
+      <button data-action="confirm-yes" class="px-4 py-2 rounded-lg bg-red-600 text-white text-sm font-medium hover:bg-red-700">Delete</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ─── STATE ────────────────────────────────────────────────────────────────────
+
+const STORAGE_KEY = 'reno_v1';
+let state = { originalBudget: 200000, expenses: [], funds: [], tab: 'dashboard', filters: { search: '', area: '', category: '' } };
+let charts = {};
+
+function load() {
+  try {
+    const s = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    state.originalBudget = s.originalBudget ?? 200000;
+    state.expenses = s.expenses ?? [];
+    state.funds = s.funds ?? [];
+  } catch(e) {}
+}
+
+function persist() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    originalBudget: state.originalBudget,
+    expenses: state.expenses,
+    funds: state.funds
+  }));
+}
+
+// ─── UTILS ────────────────────────────────────────────────────────────────────
+
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2); }
+function fmt(n) { return (n == null || isNaN(n)) ? '—' : '$' + Math.round(n).toLocaleString(); }
+function fmtSign(v) {
+  if (!v || isNaN(v) || v === 0) return '—';
+  return (v > 0 ? '+' : '−') + '$' + Math.round(Math.abs(v)).toLocaleString();
+}
+
+function totals() {
+  const extra = state.funds.reduce((s, f) => s + (f.amount || 0), 0);
+  const budget = state.originalBudget + extra;
+  const est    = state.expenses.reduce((s, e) => s + (e.est || 0), 0);
+  const act    = state.expenses.reduce((s, e) => s + (e.act || 0), 0);
+  return {
+    extra, budget, est, act,
+    remaining: budget - act,
+    pct: budget > 0 ? Math.min(100, (act / budget) * 100) : 0,
+    variance: act - est
+  };
+}
+
+const AREAS = ['Kitchen','Bathroom','Master Bathroom','Living Room','Bedroom','Master Bedroom','Laundry','Garage','Outdoor','Study','Hallway','Dining Room','Deck','Pool Area'];
+const CATS  = ['General','Labour','Materials','Fixtures','Appliances','Flooring','Painting','Electrical','Plumbing','Tiling','Cabinetry','Windows & Doors','Landscaping','Demolition','Waterproofing','Other'];
+const PAYS  = ['Bank Transfer','Credit Card','BPAY','Cash','Cheque','Debit Card'];
+const AREA_COLORS = ['#3b82f6','#8b5cf6','#ec4899','#f59e0b','#10b981','#ef4444','#06b6d4','#84cc16','#f97316','#a855f7'];
+const CAT_COLORS  = ['#1e40af','#7c3aed','#be185d','#b45309','#047857','#b91c1c','#0e7490','#4d7c0f','#c2410c','#6d28d9'];
+
+// ─── HERO ─────────────────────────────────────────────────────────────────────
+
+function renderHero() {
+  const t = totals();
+  const pct = t.pct.toFixed(1);
+  const barCol = t.pct > 90 ? 'bg-red-500' : t.pct > 70 ? 'bg-amber-400' : 'bg-emerald-400';
+  const remCol = t.remaining < 0 ? 'text-red-400' : 'text-emerald-400';
+  const varCol = t.variance > 0 ? 'text-red-400' : t.variance < 0 ? 'text-emerald-400' : 'text-slate-300';
+
+  document.getElementById('hero').innerHTML = `
+    <div class="max-w-7xl mx-auto px-4 md:px-6 pt-8 pb-7">
+      <div class="flex items-start justify-between mb-8">
+        <div>
+          <h1 class="text-2xl font-bold tracking-tight">🏠 Renovation Tracker</h1>
+          <p class="text-slate-400 text-sm mt-0.5">Budget &amp; Expense Management</p>
+        </div>
+      </div>
+
+      <!-- Big stat row -->
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-7">
+        <div class="bg-slate-800 rounded-2xl p-5 col-span-1">
+          <p class="text-slate-400 text-[11px] font-bold uppercase tracking-widest mb-2">Total Budget</p>
+          <p class="text-4xl font-black text-white leading-none">${fmt(t.budget)}</p>
+          <p class="text-slate-500 text-xs mt-2">
+            Base ${fmt(state.originalBudget)}
+            <button data-action="edit-budget"
+              class="ml-1 text-blue-400 hover:text-blue-300 underline text-xs">edit</button>
+          </p>
+        </div>
+        <div class="bg-slate-800 rounded-2xl p-5">
+          <p class="text-slate-400 text-[11px] font-bold uppercase tracking-widest mb-2">Total Estimated</p>
+          <p class="text-4xl font-black text-amber-400 leading-none">${fmt(t.est)}</p>
+          <p class="text-slate-500 text-xs mt-2">${state.expenses.length} expense${state.expenses.length !== 1 ? 's' : ''}</p>
+        </div>
+        <div class="bg-slate-800 rounded-2xl p-5">
+          <p class="text-slate-400 text-[11px] font-bold uppercase tracking-widest mb-2">Total Spent</p>
+          <p class="text-4xl font-black ${t.act > t.budget ? 'text-red-400' : 'text-white'} leading-none">${fmt(t.act)}</p>
+          <p class="${varCol} text-xs mt-2">Variance ${fmtSign(t.variance)}</p>
+        </div>
+        <div class="bg-slate-800 rounded-2xl p-5">
+          <p class="text-slate-400 text-[11px] font-bold uppercase tracking-widest mb-2">Remaining</p>
+          <p class="text-4xl font-black ${remCol} leading-none">${fmt(t.remaining)}</p>
+          <p class="text-slate-500 text-xs mt-2">${t.remaining < 0 ? '⚠️ Over budget' : pct + '% used'}</p>
+        </div>
+      </div>
+
+      <!-- Burndown bar -->
+      <div>
+        <div class="flex justify-between text-xs text-slate-400 mb-2 font-medium">
+          <span>${fmt(t.act)} spent</span>
+          <span class="font-bold text-white">${pct}% of budget used</span>
+          <span>${fmt(t.remaining)} remaining</span>
+        </div>
+        <div class="h-5 bg-slate-700 rounded-full overflow-hidden">
+          <div class="h-full ${barCol} rounded-full burndown-fill" style="width:${pct}%"></div>
+        </div>
+        <div class="flex justify-between text-[11px] text-slate-600 mt-1.5">
+          <span>$0</span>
+          <span>${fmt(t.budget)}</span>
+        </div>
+      </div>
+    </div>`;
+}
+
+// ─── NAV ──────────────────────────────────────────────────────────────────────
+
+function renderNav() {
+  document.getElementById('nav').innerHTML = `
+    <div class="max-w-7xl mx-auto px-4 md:px-6">
+      <nav class="flex">
+        ${[['dashboard','Dashboard'],['expenses','Expenses'],['funds','Funds']].map(([k,l]) => `
+          <button data-action="tab" data-tab="${k}"
+            class="px-5 py-3.5 text-sm font-semibold ${state.tab === k ? 'tab-active' : 'tab-inactive hover:text-slate-700'} transition-colors">
+            ${l}
+          </button>`).join('')}
+      </nav>
+    </div>`;
+}
+
+// ─── DASHBOARD TAB ────────────────────────────────────────────────────────────
+
+function renderDashboard() {
+  const recent = [...state.expenses].sort((a,b) => (b.date||'').localeCompare(a.date||'')).slice(0,6);
+
+  document.getElementById('content').innerHTML = `
+    <!-- Charts -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-5">
+      <div class="bg-white rounded-2xl shadow-sm p-5">
+        <h3 class="text-[11px] font-bold uppercase tracking-widest text-slate-400 mb-4">Estimated vs Actual by Area</h3>
+        <div class="relative h-56"><canvas id="chart-area"></canvas></div>
+      </div>
+      <div class="bg-white rounded-2xl shadow-sm p-5">
+        <h3 class="text-[11px] font-bold uppercase tracking-widest text-slate-400 mb-4">Actual Spend by Category</h3>
+        <div class="relative h-56"><canvas id="chart-cat"></canvas></div>
+      </div>
+    </div>
+
+    <!-- Recent expenses -->
+    <div class="bg-white rounded-2xl shadow-sm overflow-hidden">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+        <h3 class="font-semibold text-slate-700">Recent Expenses</h3>
+        <div class="flex gap-2">
+          <button data-action="add-expense" class="px-3.5 py-1.5 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-700">+ Add Expense</button>
+          <button data-action="tab" data-tab="expenses" class="px-3.5 py-1.5 bg-slate-100 text-slate-600 text-xs font-semibold rounded-lg hover:bg-slate-200">View all →</button>
+        </div>
+      </div>
+      ${tableHtml(recent, false)}
+    </div>`;
+
+  buildCharts();
+}
+
+// ─── EXPENSES TAB ─────────────────────────────────────────────────────────────
+
+function renderExpenses() {
+  const f = state.filters;
+  const rows = state.expenses.filter(e => {
+    const s = f.search.toLowerCase();
+    if (s && ![e.desc,e.area,e.cat,e.supplier,e.notes].some(v=>v?.toLowerCase().includes(s))) return false;
+    if (f.area && e.area !== f.area) return false;
+    if (f.category && e.cat !== f.category) return false;
+    return true;
+  }).sort((a,b) => (b.date||'').localeCompare(a.date||''));
+
+  const areas = [...new Set(state.expenses.map(e=>e.area).filter(Boolean))].sort();
+  const cats  = [...new Set(state.expenses.map(e=>e.cat).filter(Boolean))].sort();
+  const fEst  = rows.reduce((s,e)=>s+(e.est||0),0);
+  const fAct  = rows.reduce((s,e)=>s+(e.act||0),0);
+  const fVar  = fAct - fEst;
+
+  document.getElementById('content').innerHTML = `
+    <div class="bg-white rounded-2xl shadow-sm overflow-hidden">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+        <div>
+          <h3 class="font-semibold text-slate-700">Expenses</h3>
+          <p class="text-slate-400 text-xs mt-0.5">${rows.length} of ${state.expenses.length} shown</p>
+        </div>
+        <button data-action="add-expense" class="px-4 py-2 bg-slate-900 text-white text-sm font-semibold rounded-xl hover:bg-slate-700">+ Add Expense</button>
+      </div>
+
+      <!-- Filters -->
+      <div class="flex flex-wrap gap-2 px-5 py-3 bg-slate-50 border-b border-slate-100">
+        <input id="filter-search" value="${escHtml(f.search)}" placeholder="Search…"
+          oninput="state.filters.search=this.value;renderExpenses()"
+          class="border border-slate-200 rounded-lg px-3 py-1.5 text-sm bg-white focus:outline-none focus:border-blue-400 min-w-44"/>
+        <select id="filter-area" onchange="state.filters.area=this.value;renderExpenses()"
+          class="border border-slate-200 rounded-lg px-3 py-1.5 text-sm bg-white focus:outline-none focus:border-blue-400">
+          <option value="">All Areas</option>
+          ${areas.map(a=>`<option ${f.area===a?'selected':''}>${escHtml(a)}</option>`).join('')}
+        </select>
+        <select id="filter-cat" onchange="state.filters.category=this.value;renderExpenses()"
+          class="border border-slate-200 rounded-lg px-3 py-1.5 text-sm bg-white focus:outline-none focus:border-blue-400">
+          <option value="">All Categories</option>
+          ${cats.map(c=>`<option ${f.category===c?'selected':''}>${escHtml(c)}</option>`).join('')}
+        </select>
+        ${(f.search||f.area||f.category) ? `<button onclick="state.filters={search:'',area:'',category:''};renderExpenses()"
+          class="px-3 py-1.5 text-sm bg-slate-200 text-slate-600 rounded-lg hover:bg-slate-300">✕ Clear</button>` : ''}
+      </div>
+
+      ${tableHtml(rows, true, fEst, fAct, fVar)}
+    </div>`;
+}
+
+// ─── FUNDS TAB ────────────────────────────────────────────────────────────────
+
+function renderFunds() {
+  const t = totals();
+  const rows = [...state.funds].sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+
+  document.getElementById('content').innerHTML = `
+    <div class="bg-white rounded-2xl shadow-sm overflow-hidden">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+        <div>
+          <h3 class="font-semibold text-slate-700">Funds</h3>
+          <p class="text-slate-400 text-xs mt-0.5">Base ${fmt(state.originalBudget)} + Additional ${fmt(t.extra)} = <span class="font-semibold text-slate-600">${fmt(t.budget)}</span></p>
+        </div>
+        <button data-action="add-fund" class="px-4 py-2 bg-slate-900 text-white text-sm font-semibold rounded-xl hover:bg-slate-700">+ Add Funds</button>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-100 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <th class="text-left px-5 py-3">Date</th>
+              <th class="text-left px-5 py-3">Source / Reason</th>
+              <th class="text-right px-5 py-3">Amount Added</th>
+              <th class="text-left px-5 py-3">Notes</th>
+              <th class="px-5 py-3"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="bg-emerald-50 border-b border-slate-100">
+              <td class="px-5 py-3.5 text-slate-400 text-xs">—</td>
+              <td class="px-5 py-3.5 font-medium text-slate-700">Original Budget</td>
+              <td class="px-5 py-3.5 text-right font-bold text-emerald-600">${fmt(state.originalBudget)}</td>
+              <td class="px-5 py-3.5 text-slate-400 text-xs">—</td>
+              <td class="px-5 py-3.5">
+                <button data-action="edit-budget" class="px-2.5 py-1 text-xs bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 font-medium">Edit</button>
+              </td>
+            </tr>
+            ${rows.map(f => `
+              <tr class="border-b border-slate-50 hover:bg-slate-50 transition-colors">
+                <td class="px-5 py-3.5 text-slate-400 text-xs whitespace-nowrap">${escHtml(f.date||'—')}</td>
+                <td class="px-5 py-3.5 text-slate-700">${escHtml(f.source)}</td>
+                <td class="px-5 py-3.5 text-right font-bold text-emerald-600">${fmt(f.amount)}</td>
+                <td class="px-5 py-3.5 text-slate-400 text-xs">${escHtml(f.notes||'—')}</td>
+                <td class="px-5 py-3.5">
+                  <div class="flex gap-1.5">
+                    <button data-action="edit-fund" data-id="${f.id}" class="px-2.5 py-1 text-xs bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 font-medium">Edit</button>
+                    <button data-action="del-fund" data-id="${f.id}" class="px-2.5 py-1 text-xs bg-red-50 text-red-500 rounded-lg hover:bg-red-100 font-medium">Del</button>
+                  </div>
+                </td>
+              </tr>`).join('')}
+            ${rows.length === 0 ? `<tr><td colspan="5"><div class="text-center py-12 text-slate-300">
+              <div class="text-4xl mb-2">💰</div>
+              <div class="text-sm">No additional funds added yet</div>
+            </div></td></tr>` : ''}
+          </tbody>
+          <tfoot>
+            <tr class="border-t-2 border-slate-200 bg-slate-50">
+              <td colspan="2" class="px-5 py-3.5 font-bold text-slate-600">Total Available Budget</td>
+              <td class="px-5 py-3.5 text-right font-black text-emerald-600 text-base">${fmt(t.budget)}</td>
+              <td colspan="2"></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>`;
+}
+
+// ─── TABLE HELPER ─────────────────────────────────────────────────────────────
+
+function tableHtml(rows, showActions, fEst, fAct, fVar) {
+  if (rows.length === 0) return `<div class="text-center py-14 text-slate-300">
+    <div class="text-4xl mb-2">🧾</div>
+    <div class="text-sm">${state.expenses.length === 0 ? 'No expenses yet — click "+ Add Expense" to get started' : 'No expenses match your filters'}</div>
+  </div>`;
+
+  const cols = showActions
+    ? ['Date','Area','Category','Description','Supplier','Payment','Estimated','Actual','Variance','Notes','']
+    : ['Date','Area','Category','Description','Estimated','Actual','Variance'];
+
+  return `<div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="bg-slate-50 border-b border-slate-100 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+          ${cols.map((c,i) => `<th class="text-left px-4 py-3 ${(showActions && i>=6 && i<=8)||(!showActions && i>=4 && i<=6) ? 'text-right':''} whitespace-nowrap">${c}</th>`).join('')}
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map(e => {
+          const v = (e.act||0) - (e.est||0);
+          const vCls = v > 0 ? 'text-red-500' : v < 0 ? 'text-emerald-600' : 'text-slate-400';
+          return `<tr class="border-b border-slate-50 hover:bg-slate-50 transition-colors">
+            <td class="px-4 py-3.5 text-slate-400 text-xs whitespace-nowrap">${escHtml(e.date||'—')}</td>
+            <td class="px-4 py-3.5"><span class="inline-block px-2 py-0.5 text-xs font-medium bg-blue-50 text-blue-600 rounded-md whitespace-nowrap">${escHtml(e.area)}</span></td>
+            <td class="px-4 py-3.5"><span class="inline-block px-2 py-0.5 text-xs font-medium bg-violet-50 text-violet-600 rounded-md whitespace-nowrap">${escHtml(e.cat)}</span></td>
+            <td class="px-4 py-3.5 text-slate-700 max-w-[180px] truncate">${escHtml(e.desc)}</td>
+            ${showActions ? `
+            <td class="px-4 py-3.5 text-slate-400 text-xs whitespace-nowrap">${escHtml(e.supplier||'—')}</td>
+            <td class="px-4 py-3.5 text-slate-400 text-xs whitespace-nowrap">${escHtml(e.payment||'—')}</td>` : ''}
+            <td class="px-4 py-3.5 text-right font-medium">${fmt(e.est)}</td>
+            <td class="px-4 py-3.5 text-right font-bold">${fmt(e.act)}</td>
+            <td class="px-4 py-3.5 text-right font-medium ${vCls}">${fmtSign(v)}</td>
+            ${showActions ? `
+            <td class="px-4 py-3.5 text-slate-400 text-xs max-w-[120px] truncate" title="${escHtml(e.notes||'')}">${escHtml(e.notes||'—')}</td>
+            <td class="px-4 py-3.5">
+              <div class="flex gap-1.5">
+                <button data-action="edit-expense" data-id="${e.id}" class="px-2.5 py-1 text-xs bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 font-medium">Edit</button>
+                <button data-action="del-expense" data-id="${e.id}" title="Delete expense" class="p-1.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors">
+                  <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+                  </svg>
+                </button>
+              </div>
+            </td>` : ''}
+          </tr>`;
+        }).join('')}
+      </tbody>
+      ${showActions && rows.length > 0 ? `
+      <tfoot>
+        <tr class="border-t-2 border-slate-200 bg-slate-50 font-bold">
+          <td colspan="6" class="px-4 py-3.5 text-slate-500">${rows.length} item${rows.length!==1?'s':''} ${state.filters.search||state.filters.area||state.filters.category?'(filtered)':''}</td>
+          <td class="px-4 py-3.5 text-right">${fmt(fEst)}</td>
+          <td class="px-4 py-3.5 text-right">${fmt(fAct)}</td>
+          <td class="px-4 py-3.5 text-right ${fVar>0?'text-red-500':fVar<0?'text-emerald-600':'text-slate-400'}">${fmtSign(fVar)}</td>
+          <td colspan="2"></td>
+        </tr>
+      </tfoot>` : ''}
+    </table>
+  </div>`;
+}
+
+// ─── CHARTS ───────────────────────────────────────────────────────────────────
+
+function buildCharts() {
+  try { Object.values(charts).forEach(c => c.destroy()); } catch(e) {}
+  charts = {};
+  if (typeof Chart === 'undefined') return;
+
+  const areaMap = {};
+  state.expenses.forEach(e => {
+    if (!e.area) return;
+    areaMap[e.area] = areaMap[e.area] || { est:0, act:0 };
+    areaMap[e.area].est += e.est || 0;
+    areaMap[e.area].act += e.act || 0;
+  });
+
+  const catMap = {};
+  state.expenses.forEach(e => {
+    if (!e.cat) return;
+    catMap[e.cat] = (catMap[e.cat] || 0) + (e.act || 0);
+  });
+
+  const areaEl = document.getElementById('chart-area');
+  const catEl  = document.getElementById('chart-cat');
+
+  if (areaEl) {
+    const aLabels = Object.keys(areaMap);
+    if (aLabels.length === 0) {
+      areaEl.parentElement.innerHTML = '<div class="h-56 flex flex-col items-center justify-center text-slate-300"><div class="text-3xl mb-2">📊</div><div class="text-sm">Add expenses to see chart</div></div>';
+    } else {
+      charts.area = new Chart(areaEl, {
+        type: 'bar',
+        data: {
+          labels: aLabels,
+          datasets: [
+            { label:'Estimated', data: aLabels.map(a=>areaMap[a].est), backgroundColor:'#3b82f640', borderColor:'#3b82f6', borderWidth:1.5, borderRadius:4 },
+            { label:'Actual',    data: aLabels.map(a=>areaMap[a].act), backgroundColor:'#1e40af90', borderColor:'#1e40af', borderWidth:1.5, borderRadius:4 }
+          ]
+        },
+        options: {
+          responsive:true, maintainAspectRatio:false,
+          plugins:{ legend:{ position:'bottom', labels:{ boxWidth:10, font:{size:11} } } },
+          scales:{
+            x:{ grid:{display:false}, ticks:{font:{size:11}} },
+            y:{ grid:{color:'#f1f5f9'}, ticks:{ font:{size:11}, callback:v=>'$'+(v>=1000?(v/1000).toFixed(0)+'k':v) } }
+          }
+        }
+      });
+    }
+  }
+
+  if (catEl) {
+    const cLabels = Object.keys(catMap).filter(k=>catMap[k]>0);
+    if (cLabels.length === 0) {
+      catEl.parentElement.innerHTML = '<div class="h-56 flex flex-col items-center justify-center text-slate-300"><div class="text-3xl mb-2">🥧</div><div class="text-sm">Add expenses to see chart</div></div>';
+    } else {
+      charts.cat = new Chart(catEl, {
+        type: 'doughnut',
+        data: {
+          labels: cLabels,
+          datasets: [{ data: cLabels.map(c=>catMap[c]), backgroundColor: CAT_COLORS.slice(0,cLabels.length), borderWidth:2, borderColor:'#fff' }]
+        },
+        options: {
+          responsive:true, maintainAspectRatio:false, cutout:'55%',
+          plugins:{
+            legend:{ position:'right', labels:{ boxWidth:10, font:{size:11}, padding:8 } },
+            tooltip:{ callbacks:{ label: ctx=>' '+ctx.label+': $'+Math.round(ctx.raw).toLocaleString() } }
+          }
+        }
+      });
+    }
+  }
+}
+
+// ─── RENDER MAIN ──────────────────────────────────────────────────────────────
+
+function render() {
+  renderHero();
+  renderNav();
+  if (state.tab === 'dashboard') renderDashboard();
+  else if (state.tab === 'expenses') renderExpenses();
+  else if (state.tab === 'funds') renderFunds();
+}
+
+// ─── MODALS ───────────────────────────────────────────────────────────────────
+
+function showModal(html) {
+  document.getElementById('modal-box').innerHTML = html;
+  document.getElementById('modal-overlay').classList.remove('hidden');
+}
+
+function closeModal() {
+  document.getElementById('modal-overlay').classList.add('hidden');
+  document.getElementById('modal-box').innerHTML = '';
+}
+
+let _confirmCb = null;
+
+function showConfirm(msg, onYes) {
+  _confirmCb = onYes;
+  document.getElementById('confirm-msg').textContent = msg;
+  document.getElementById('confirm-overlay').classList.remove('hidden');
+}
+
+function closeConfirm() {
+  document.getElementById('confirm-overlay').classList.add('hidden');
+  _confirmCb = null;
+}
+
+// ─── EXPENSE MODAL ────────────────────────────────────────────────────────────
+
+function openExpenseModal(e) {
+  const isEdit = !!e;
+  showModal(`
+    <div class="sticky top-0 bg-white rounded-t-2xl z-10 flex items-center justify-between px-6 py-4 border-b border-slate-100">
+      <h2 class="font-bold text-lg">${isEdit ? 'Edit Expense' : 'Add Expense'}</h2>
+      <button data-action="close-modal" class="text-2xl text-slate-300 hover:text-slate-500 leading-none px-1">×</button>
+    </div>
+    <form id="expense-form" class="py-5 grid grid-cols-2" onsubmit="return false">
+      <div class="flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Date</label>
+        <input name="date" type="date" value="${e?.date||''}" class="inp"/>
+      </div>
+      <div class="flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Payment Method</label>
+        <select name="payment" class="inp">
+          <option value="">Select…</option>
+          ${PAYS.map(p=>`<option ${e?.payment===p?'selected':''}>${p}</option>`).join('')}
+        </select>
+      </div>
+      <div class="flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Category *</label>
+        <select name="cat" class="inp" required>
+          <option value="">Select category…</option>
+          ${[...new Set([...CATS, ...(e?.cat && !CATS.includes(e.cat) ? [e.cat] : [])])].map(c=>`<option ${e?.cat===c?'selected':''}>${escHtml(c)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="col-span-2 flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Description *</label>
+        <input name="desc" value="${escHtml(e?.desc||'')}" placeholder="What was done or purchased?" class="inp" required/>
+      </div>
+      <div class="col-span-2 flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Supplier</label>
+        <input name="supplier" value="${escHtml(e?.supplier||'')}" placeholder="Company or tradesperson name" class="inp"/>
+      </div>
+      <div class="flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Estimated Cost ($)</label>
+        <input name="est" type="number" min="0" step="0.01" value="${e?.est??''}" placeholder="0.00" class="inp"
+          oninput="const a=document.querySelector('#expense-form [name=act]');if(a&&!a.dataset.edited)a.value=this.value"/>
+      </div>
+      <div class="flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Actual Cost ($)</label>
+        <input name="act" type="number" min="0" step="0.01" value="${e?.act??''}" placeholder="Auto-fills from estimated" class="inp"
+          oninput="this.dataset.edited='true'"/>
+      </div>
+      <div class="col-span-2 flex flex-col gap-1 px-6 pb-4">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Notes</label>
+        <textarea name="notes" rows="2" placeholder="Invoice ref, any notes…" class="inp resize-none">${escHtml(e?.notes||'')}</textarea>
+      </div>
+    </form>
+    <div class="sticky bottom-0 bg-white rounded-b-2xl px-6 py-4 border-t border-slate-100 flex justify-end gap-2">
+      <button data-action="close-modal" class="px-4 py-2 text-sm font-semibold bg-slate-100 text-slate-600 rounded-xl hover:bg-slate-200">Cancel</button>
+      <button data-action="save-expense" data-id="${e?.id||''}" class="px-4 py-2 text-sm font-semibold bg-slate-900 text-white rounded-xl hover:bg-slate-700">${isEdit ? 'Save Changes' : 'Add Expense'}</button>
+    </div>`);
+}
+
+function saveExpense(id) {
+  const f = document.getElementById('expense-form');
+  const cat = f.cat.value.trim(), desc = f.desc.value.trim();
+  if (!cat || !desc) { alert('Category and Description are required.'); return; }
+  const obj = {
+    id: id || uid(),
+    date: f.date.value,
+    area: state.expenses.find(x => x.id === id)?.area || '', cat, desc,
+    supplier: f.supplier.value.trim(),
+    payment: f.payment.value,
+    est: f.est.value !== '' ? parseFloat(f.est.value) : null,
+    act: f.act.value !== '' ? parseFloat(f.act.value) : null,
+    notes: f.notes.value.trim()
+  };
+  const isNew = !id;
+  if (id) {
+    state.expenses = state.expenses.map(e => e.id === id ? obj : e);
+  } else {
+    state.expenses.push(obj);
+  }
+  persist();
+  render();
+  document.getElementById('modal-box').innerHTML = `
+    <div class="flex flex-col items-center text-center px-8 py-12">
+      <div class="text-6xl mb-5">✅</div>
+      <h2 class="text-2xl font-bold text-slate-800 mb-2">${isNew ? 'Expense Added' : 'Expense Updated'}</h2>
+      <p class="text-slate-500 text-sm mb-1"><span class="font-semibold text-slate-700">${escHtml(obj.desc)}</span></p>
+      <p class="text-slate-400 text-sm mb-8">${escHtml(obj.cat)}${obj.date ? ' · ' + obj.date : ''}${obj.act != null ? ' · $' + Math.round(obj.act).toLocaleString() : ''}</p>
+      <button data-action="close-modal" class="px-8 py-3 bg-slate-900 text-white font-semibold rounded-xl hover:bg-slate-700 w-full text-base">OK</button>
+    </div>`;
+}
+
+// ─── FUND MODAL ───────────────────────────────────────────────────────────────
+
+function openFundModal(f) {
+  const isEdit = !!f;
+  showModal(`
+    <div class="sticky top-0 bg-white rounded-t-2xl z-10 flex items-center justify-between px-6 py-4 border-b border-slate-100">
+      <h2 class="font-bold text-lg">${isEdit ? 'Edit Funds Entry' : 'Add Funds'}</h2>
+      <button data-action="close-modal" class="text-2xl text-slate-300 hover:text-slate-500 leading-none px-1">×</button>
+    </div>
+    <form id="fund-form" class="px-6 py-5 flex flex-col gap-4" onsubmit="return false">
+      <div class="flex flex-col gap-1">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Date</label>
+        <input name="date" type="date" value="${f?.date||''}" class="inp"/>
+      </div>
+      <div class="flex flex-col gap-1">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Source / Reason *</label>
+        <input name="source" value="${escHtml(f?.source||'')}" placeholder="e.g. Additional savings, loan drawdown" class="inp" required/>
+      </div>
+      <div class="flex flex-col gap-1">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Amount Added ($) *</label>
+        <input name="amount" type="number" min="0" step="0.01" value="${f?.amount??''}" placeholder="0.00" class="inp" required/>
+      </div>
+      <div class="flex flex-col gap-1">
+        <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Notes</label>
+        <textarea name="notes" rows="2" placeholder="Any notes…" class="inp resize-none">${escHtml(f?.notes||'')}</textarea>
+      </div>
+    </form>
+    <div class="sticky bottom-0 bg-white rounded-b-2xl px-6 py-4 border-t border-slate-100 flex justify-end gap-2">
+      <button data-action="close-modal" class="px-4 py-2 text-sm font-semibold bg-slate-100 text-slate-600 rounded-xl hover:bg-slate-200">Cancel</button>
+      <button data-action="save-fund" data-id="${f?.id||''}" class="px-4 py-2 text-sm font-semibold bg-slate-900 text-white rounded-xl hover:bg-slate-700">${isEdit ? 'Save Changes' : 'Add Funds'}</button>
+    </div>`);
+}
+
+function saveFund(id) {
+  const f = document.getElementById('fund-form');
+  const source = f.source.value.trim();
+  if (!source || f.amount.value === '') { alert('Source/Reason and Amount are required.'); return; }
+  const obj = { id: id || uid(), date: f.date.value, source, amount: parseFloat(f.amount.value), notes: f.notes.value.trim() };
+  if (id) {
+    state.funds = state.funds.map(x => x.id === id ? obj : x);
+  } else {
+    state.funds.push(obj);
+  }
+  persist();
+  closeModal();
+  render();
+}
+
+// ─── BUDGET MODAL ─────────────────────────────────────────────────────────────
+
+function openBudgetModal() {
+  showModal(`
+    <div class="sticky top-0 bg-white rounded-t-2xl z-10 flex items-center justify-between px-6 py-4 border-b border-slate-100">
+      <h2 class="font-bold text-lg">Edit Original Budget</h2>
+      <button data-action="close-modal" class="text-2xl text-slate-300 hover:text-slate-500 leading-none px-1">×</button>
+    </div>
+    <div class="px-6 py-5 flex flex-col gap-1">
+      <label class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Original Budget ($)</label>
+      <input id="budget-input" type="number" min="0" step="1" value="${state.originalBudget}" class="inp text-lg font-bold" autofocus/>
+    </div>
+    <div class="sticky bottom-0 bg-white rounded-b-2xl px-6 py-4 border-t border-slate-100 flex justify-end gap-2">
+      <button data-action="close-modal" class="px-4 py-2 text-sm font-semibold bg-slate-100 text-slate-600 rounded-xl hover:bg-slate-200">Cancel</button>
+      <button data-action="save-budget" class="px-4 py-2 text-sm font-semibold bg-slate-900 text-white rounded-xl hover:bg-slate-700">Save</button>
+    </div>`);
+  setTimeout(() => document.getElementById('budget-input')?.focus(), 50);
+}
+
+function saveBudget() {
+  const v = parseFloat(document.getElementById('budget-input').value);
+  if (isNaN(v) || v < 0) { alert('Enter a valid amount.'); return; }
+  state.originalBudget = v;
+  persist();
+  closeModal();
+  render();
+}
+
+// ─── EVENT DELEGATION ─────────────────────────────────────────────────────────
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+  const id = el.dataset.id;
+
+  if (action === 'tab')          { state.tab = el.dataset.tab; render(); return; }
+  if (action === 'add-expense')  { openExpenseModal(null); return; }
+  if (action === 'add-fund')     { openFundModal(null); return; }
+  if (action === 'edit-budget')  { openBudgetModal(); return; }
+  if (action === 'close-modal')  { closeModal(); return; }
+  if (action === 'close-confirm'){ closeConfirm(); return; }
+  if (action === 'confirm-yes')  { if (_confirmCb) _confirmCb(); closeConfirm(); return; }
+  if (action === 'save-expense') { saveExpense(id); return; }
+  if (action === 'save-fund')    { saveFund(id); return; }
+  if (action === 'save-budget')  { saveBudget(); return; }
+
+  if (action === 'edit-expense') {
+    openExpenseModal(state.expenses.find(x => x.id === id));
+    return;
+  }
+  if (action === 'del-expense') {
+    const ex = state.expenses.find(x => x.id === id);
+    showConfirm(`Delete "${ex?.desc}"? This cannot be undone.`, () => {
+      state.expenses = state.expenses.filter(x => x.id !== id);
+      persist(); render();
+    });
+    return;
+  }
+  if (action === 'edit-fund') {
+    openFundModal(state.funds.find(x => x.id === id));
+    return;
+  }
+  if (action === 'del-fund') {
+    const fd = state.funds.find(x => x.id === id);
+    showConfirm(`Delete "${fd?.source}"? This cannot be undone.`, () => {
+      state.funds = state.funds.filter(x => x.id !== id);
+      persist(); render();
+    });
+    return;
+  }
+});
+
+// close modals on overlay click
+document.getElementById('modal-overlay').addEventListener('click', e => {
+  if (e.target === document.getElementById('modal-overlay')) closeModal();
+});
+document.getElementById('confirm-overlay').addEventListener('click', e => {
+  if (e.target === document.getElementById('confirm-overlay')) closeConfirm();
+});
+
+// ─── SHARED CSS INJECTED VIA TAILWIND ─────────────────────────────────────────
+
+function injectInputStyles() {
+  const s = document.createElement('style');
+  s.textContent = `.inp { border: 1.5px solid #e2e8f0; border-radius: 10px; padding: 0.55rem 0.85rem; font-size: 0.875rem; font-family: inherit; width: 100%; background: #fff; color: #1e293b; transition: border-color 0.15s; }
+  .inp:focus { outline: none; border-color: #2563eb; box-shadow: 0 0 0 3px #2563eb18; }
+  select.inp { padding-right: 2.5rem; }`;
+  document.head.appendChild(s);
+}
+
+// ─── ESCAPE HTML ──────────────────────────────────────────────────────────────
+
+function escHtml(s) {
+  return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+
+injectInputStyles();
+load();
+render();
+</script>
+</body>
+</html>
