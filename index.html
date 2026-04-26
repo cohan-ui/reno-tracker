@@ -50,9 +50,14 @@
 <script>
 // ─── STATE ────────────────────────────────────────────────────────────────────
 
+// ── Paste your Apps Script Web App URL here after deploying ──────────────────
+const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwdS3D23w1RQ-qaIFjbV2gKAc-tt2V5UROfmPLCA3_Shq0mNXIsul6uP6NV59KjCbZb/exec';
+// ─────────────────────────────────────────────────────────────────────────────
+
 const STORAGE_KEY = 'reno_v1';
 let state = { originalBudget: 200000, expenses: [], funds: [], tab: 'dashboard', filters: { search: '', area: '', category: '' } };
 let charts = {};
+let syncStatus = 'idle'; // 'idle' | 'syncing' | 'ok' | 'error'
 
 function load() {
   try {
@@ -63,12 +68,79 @@ function load() {
   } catch(e) {}
 }
 
-function persist() {
+function cacheLocally() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify({
     originalBudget: state.originalBudget,
     expenses: state.expenses,
     funds: state.funds
   }));
+}
+
+function persist() {
+  cacheLocally();
+  if (SCRIPT_URL) saveToSheet();
+}
+
+async function loadFromSheet() {
+  if (!SCRIPT_URL) return;
+  syncStatus = 'syncing'; updateSyncIndicator();
+  try {
+    const res = await fetch(SCRIPT_URL);
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    state.originalBudget = parseFloat(data.originalBudget) || 200000;
+    state.expenses = (data.expenses || []).map(e => ({
+      ...e,
+      est: e.est !== null && e.est !== '' ? parseFloat(e.est) : null,
+      act: e.act !== null && e.act !== '' ? parseFloat(e.act) : null,
+    }));
+    state.funds = (data.funds || []).map(f => ({
+      ...f,
+      amount: f.amount !== null && f.amount !== '' ? parseFloat(f.amount) : null,
+    }));
+    cacheLocally();
+    syncStatus = 'ok';
+  } catch(e) {
+    console.warn('Sheet load failed:', e);
+    syncStatus = 'error';
+  }
+  updateSyncIndicator();
+  render();
+}
+
+async function saveToSheet() {
+  if (!SCRIPT_URL) return;
+  syncStatus = 'syncing'; updateSyncIndicator();
+  try {
+    const body = new URLSearchParams({
+      data: JSON.stringify({
+        originalBudget: state.originalBudget,
+        expenses: state.expenses,
+        funds: state.funds
+      })
+    });
+    const res = await fetch(SCRIPT_URL, { method: 'POST', body });
+    const result = await res.json();
+    if (result.error) throw new Error(result.error);
+    syncStatus = 'ok';
+  } catch(e) {
+    console.warn('Sheet save failed:', e);
+    syncStatus = 'error';
+  }
+  updateSyncIndicator();
+}
+
+function updateSyncIndicator() {
+  const el = document.getElementById('sync-indicator');
+  if (!el) return;
+  const configs = {
+    idle:    { dot: 'bg-slate-600',              label: 'Local only' },
+    syncing: { dot: 'bg-amber-400 animate-pulse', label: 'Syncing…' },
+    ok:      { dot: 'bg-emerald-400',             label: 'Synced to Google Sheets' },
+    error:   { dot: 'bg-red-400',                 label: 'Sync failed — check console' },
+  };
+  const c = configs[syncStatus] || configs.idle;
+  el.innerHTML = `<div class="w-2 h-2 rounded-full ${c.dot} flex-shrink-0"></div><span>${c.label}</span>`;
 }
 
 // ─── UTILS ────────────────────────────────────────────────────────────────────
@@ -115,6 +187,7 @@ function renderHero() {
           <h1 class="text-2xl font-bold tracking-tight">🏠 Renovation Tracker</h1>
           <p class="text-slate-400 text-sm mt-0.5">Budget &amp; Expense Management</p>
         </div>
+        <div id="sync-indicator" class="flex items-center gap-1.5 text-xs text-slate-500 mt-1"></div>
       </div>
 
       <!-- Big stat row -->
@@ -736,8 +809,10 @@ function escHtml(s) {
 // ─── INIT ─────────────────────────────────────────────────────────────────────
 
 injectInputStyles();
-load();
-render();
+load();       // instant load from localStorage
+render();     // show UI immediately
+updateSyncIndicator();
+loadFromSheet(); // fetch fresh data from Google Sheet in background
 </script>
 </body>
 </html>
